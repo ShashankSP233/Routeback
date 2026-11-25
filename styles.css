@@ -1222,6 +1222,12 @@ tbody tr:hover {
 .expense-gst-entry .form-field input { width: 100%; }
 .expense-gst-total { display: flex; flex-direction: column; gap: 6px; padding: 7px 0; }
 .expense-gst-total strong, .expense-gst-summary b { color: var(--ink); font-size: 11px; }
+.expense-gst-entry { grid-template-columns: 1fr; }
+.expense-gst-entry > .form-hint { grid-column: 1; }
+.gst-partition-rows { display: grid; gap: 8px; }
+.gst-partition-row { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(140px, 1fr) auto; gap: 8px; align-items: end; }
+.gst-partition-row .form-field { margin: 0; }
+.gst-partition-row [data-remove-gst-partition] { margin-bottom: 2px; }
 .expense-detail-proofs { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 7px; margin-top: 8px; }
 .expense-detail-proofs .proof { margin-top: 0; }
 .expense-proof-upload { display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--accent); font-size: 11px; cursor: pointer; }
@@ -1235,4 +1241,5 @@ tbody tr:hover {
   .expense-detail-main > strong { grid-column: 2; grid-row: 1 / span 3; }
   .expense-detail-main > small { grid-column: 1; }
   .expense-gst-entry, .expense-gst-summary { grid-template-columns: 1fr; }
+  .gst-partition-row { grid-template-columns: 1fr; }
 }

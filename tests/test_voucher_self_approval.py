@@ -169,6 +169,86 @@ class VoucherSelfApprovalTests(unittest.TestCase):
         self.assertEqual(result["expenses"][0]["gross_amount"], "100.00")
         self.assertEqual(result["expenses"][0]["gst_amount"], "18.00")
 
+    def test_accounts_approval_saves_multiple_gst_partitions(self):
+        accounts, voucher = self.create_voucher(
+            Role.ACCOUNTS, Status.ACCOUNTS_REVIEW, "gst-partitions"
+        )
+        expense = ExpenseLine(
+            voucher_id=voucher.id,
+            category="Airfare",
+            description="Mumbai to Assam",
+            bill_number="INV-FLIGHT",
+            amount=Decimal("15000.00"),
+            is_gst=True,
+        )
+        self.db.add(expense)
+        self.db.commit()
+        self.db.refresh(voucher)
+
+        result = voucher_action(
+            voucher.id,
+            ActionIn(
+                action="approve",
+                gst_breakdown=[
+                    {
+                        "expense_id": expense.id,
+                        "partitions": [
+                            {"amount": "14200.00", "gst_rate": "18.00"},
+                            {"amount": "800.00", "gst_rate": "5.00"},
+                        ],
+                    }
+                ],
+            ),
+            accounts,
+            self.db,
+        )
+
+        saved = result["expenses"][0]
+        self.assertEqual(saved["amount"], "15000.00")
+        self.assertEqual(saved["gross_amount"], "12795.80")
+        self.assertEqual(saved["gst_amount"], "2204.20")
+        self.assertEqual(
+            saved["gst_partitions"][0]["gst_rate"],
+            "18.00",
+        )
+        self.assertEqual(saved["gst_partitions"][1]["gst_rate"], "5.00")
+
+    def test_gst_partition_amount_must_match_expense_total(self):
+        accounts, voucher = self.create_voucher(
+            Role.ACCOUNTS, Status.ACCOUNTS_REVIEW, "gst-partition-invalid"
+        )
+        expense = ExpenseLine(
+            voucher_id=voucher.id,
+            category="Airfare",
+            description="Mumbai to Assam",
+            bill_number="INV-FLIGHT",
+            amount=Decimal("15000.00"),
+            is_gst=True,
+        )
+        self.db.add(expense)
+        self.db.commit()
+        self.db.refresh(voucher)
+
+        with self.assertRaises(HTTPException) as error:
+            voucher_action(
+                voucher.id,
+                ActionIn(
+                    action="approve",
+                    gst_breakdown=[
+                        {
+                            "expense_id": expense.id,
+                            "partitions": [
+                                {"amount": "14000.00", "gst_rate": "18.00"},
+                                {"amount": "800.00", "gst_rate": "5.00"},
+                            ],
+                        }
+                    ],
+                ),
+                accounts,
+                self.db,
+            )
+        self.assertEqual(error.exception.status_code, 422)
+
     def test_csv_report_includes_accounts_gst_breakdown(self):
         accounts, voucher = self.create_voucher(
             Role.ACCOUNTS, Status.CLOSED, "gst-csv"
@@ -272,6 +352,10 @@ class VoucherSelfApprovalTests(unittest.TestCase):
         self.assertEqual(result["approval_project_code"], "Assam")
 
         loaded = get_voucher(self.db, voucher.id)
+        self.assertEqual(
+            loaded.approval_recipient,
+            "Hon. Chairman Sir, Managing Director Sir",
+        )
         submission = approval_signature_event(loaded, Role.EMPLOYEE, "Submitted")
         self.assertIsNone(submission)
         note_html = approval_note_html(loaded)

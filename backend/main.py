@@ -13,7 +13,7 @@ import zipfile
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -49,6 +49,7 @@ from .security import hash_password, verify_password
 
 WEB_ROOT = Path(__file__).resolve().parent.parent
 UPLOAD_ROOT = Path(os.getenv("UPLOAD_DIR", str(WEB_ROOT / "private_uploads"))).resolve()
+APPROVAL_RECIPIENT = "Hon. Chairman Sir, Managing Director Sir"
 SESSION_SECRET = os.getenv("SESSION_SECRET", "")
 if len(SESSION_SECRET) < 32:
     raise RuntimeError(
@@ -182,6 +183,12 @@ async def lifespan(_: FastAPI):
             text(
                 "ALTER TABLE travel_expense_lines ADD COLUMN IF NOT EXISTS "
                 "gst_amount NUMERIC(12, 2)"
+            )
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE travel_expense_lines ADD COLUMN IF NOT EXISTS "
+                "gst_partitions_json TEXT NOT NULL DEFAULT '[]'"
             )
         )
     with SessionLocal() as db:
@@ -340,10 +347,16 @@ class ExpenseIn(BaseModel):
         return self
 
 
+class ExpenseGSTPartitionIn(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    gst_rate: Decimal = Field(ge=0, max_digits=5, decimal_places=2)
+
+
 class ExpenseGSTIn(BaseModel):
     expense_id: int = Field(gt=0)
-    gross_amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
-    gst_amount: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    gross_amount: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
+    gst_amount: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    partitions: list[ExpenseGSTPartitionIn] | None = Field(default=None, max_length=20)
 
 
 class VoucherIn(BaseModel):
@@ -546,7 +559,7 @@ def serialize(v: Voucher) -> dict:
         "payment_date": v.payment_date.isoformat() if v.payment_date else None,
         "payment_account": v.payment_account,
         "payment_method": v.payment_method,
-        "approval_recipient": v.approval_recipient,
+        "approval_recipient": APPROVAL_RECIPIENT if v.approval_recipient else None,
         "approval_project_code": v.approval_project_code,
         "approval_note_printed_at": (
             v.approval_note_printed_at.isoformat()
@@ -565,6 +578,7 @@ def serialize(v: Voucher) -> dict:
                 "is_gst": x.is_gst,
                 "gross_amount": str(x.gross_amount) if x.gross_amount is not None else None,
                 "gst_amount": str(x.gst_amount) if x.gst_amount is not None else None,
+                "gst_partitions": expense_gst_partitions(x),
                 "attachments": [
                     {"id": f.id, "name": f.original_name, "content_type": f.content_type}
                     for f in x.attachments
@@ -641,6 +655,29 @@ def approval_project_reference(voucher: Voucher) -> str | None:
     )
 
 
+def expense_gst_partitions(expense: ExpenseLine) -> list[dict[str, str]]:
+    try:
+        value = json.loads(expense.gst_partitions_json or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(value, list):
+        return []
+    return [
+        {
+            "amount": str(partition["amount"]),
+            "gst_rate": str(partition["gst_rate"]),
+            "gross_amount": str(partition["gross_amount"]),
+            "gst_amount": str(partition["gst_amount"]),
+        }
+        for partition in value
+        if isinstance(partition, dict)
+        and all(
+            key in partition
+            for key in ("amount", "gst_rate", "gross_amount", "gst_amount")
+        )
+    ]
+
+
 def require_approval_signatures(v: Voucher) -> None:
     for role, approval_action, label in approval_signature_requirements(v):
         event = approval_signature_event(v, role, approval_action)
@@ -655,9 +692,7 @@ def require_printed_note(v: Voucher) -> None:
     if not v.approval_note_printed_at:
         raise HTTPException(409, "Print the approval note during Printing before downloading it")
     if not (
-        v.approval_recipient
-        and v.payment_account
-        and v.payment_method
+        v.payment_method
         and (not v.project_id or approval_project_reference(v))
     ):
         raise HTTPException(409, "Complete the approval-note details before downloading it")
@@ -731,9 +766,7 @@ def approval_note_html(v: Voucher) -> str:
         for role, action, title in approval_signature_requirements(v)
     ]
     note_ready = bool(
-        v.approval_recipient
-        and v.payment_account
-        and v.payment_method
+        v.payment_method
         and (not v.project_id or approval_project_reference(v))
         and all(
             event and event.actor_name.strip()
@@ -788,12 +821,19 @@ def approval_note_html(v: Voucher) -> str:
             if attachment.expense_line_id == expense.id
         ]
         bill_names = ", ".join(files) or "No bill attached"
+        gst_partitions = expense_gst_partitions(expense)
+        description = expense.description
+        if gst_partitions:
+            description += " | GST partitions: " + "; ".join(
+                f"{partition['amount']} at {partition['gst_rate']}%"
+                for partition in gst_partitions
+            )
         expense_rows.append(
             "<tr>"
             f"<td>{index}</td><td>{value(v.id)}</td><td>{travel_dates}</td>"
             f"<td>{value(employee_name)}</td>"
             f"<td>{value(project)}</td><td>{value(expense.category)}</td>"
-            f"<td>{value(expense.description)}</td>"
+            f"<td>{value(description)}</td>"
             f"<td>{value(expense.bill_number)}</td>"
             f"<td>{'Yes' if files else 'No'} · {value(bill_names)}</td>"
             f"<td class=\"amount\">{amount(expense.amount)}</td></tr>"
@@ -868,7 +908,7 @@ def approval_note_html(v: Voucher) -> str:
         "<h1>APPROVAL NOTE</h1></header><table class=\"meta\">"
         f"<tr><td>Request No.</td><td>{value(v.id)}</td><td>Date</td>"
         f"<td>{note_date:%d %b %Y}</td></tr>"
-        f"<tr><td>To</td><td colspan=\"3\">{value(v.approval_recipient)}</td></tr>"
+        f"<tr><td>To</td><td colspan=\"3\">{APPROVAL_RECIPIENT}</td></tr>"
         f"{from_row}"
         f"<tr><td>Subject</td><td colspan=\"3\">{value(v.purpose)} · {travel_dates}</td></tr>"
         "</table><h2 class=\"section-title\">Project-wise Fund Requirement</h2>"
@@ -881,7 +921,6 @@ def approval_note_html(v: Voucher) -> str:
         f"<p><strong>Amount in Words:</strong> {amount_in_words(v.amount)}</p>"
         f"<div class=\"purpose\"><strong>Purpose:</strong> {value(v.purpose)} · {value(location or project)}</div>"
         f"<div class=\"payment\">{payment_to}"
-        f"<p><strong>Paid From:</strong> {value(v.payment_account)}</p>"
         f"<p><strong>Mode:</strong> {payment_method}</p></div>"
         "<section class=\"digital-section\"><h2>Digital Verification</h2>"
         "<div class=\"digital-signatures\">"
@@ -1349,6 +1388,7 @@ def export_vouchers_csv(
             "Travel medium", "Purpose", "Expense category", "Expense description",
             "Bill number", "Gross amount (before GST)", "GST amount", "Total amount",
             "GST included",
+            "GST partitions",
             "Voucher total", "Status", "Payment reference", "Payment date", "Proof files",
         ]
     )
@@ -1399,6 +1439,15 @@ def export_vouchers_csv(
                     ),
                     cell(expense.amount if expense else ""),
                     cell("Yes" if expense and expense.is_gst else "No" if expense else ""),
+                    cell(
+                        "; ".join(
+                            f"{partition['amount']} at {partition['gst_rate']}% "
+                            f"(gross {partition['gross_amount']}, GST {partition['gst_amount']})"
+                            for partition in expense_gst_partitions(expense)
+                        )
+                        if expense
+                        else ""
+                    ),
                     cell(voucher.amount),
                     cell(voucher.status),
                     cell(voucher.payment_reference),
@@ -1758,15 +1807,58 @@ def voucher_action(
                 )
             for expense in gst_expenses:
                 amounts = breakdown_by_id[expense.id]
-                if amounts.gross_amount + amounts.gst_amount != expense.amount:
-                    raise HTTPException(
-                        422,
-                        "Gross amount plus GST amount must equal the submitted total for every GST bill",
+                if amounts.partitions:
+                    partition_total = sum(
+                        (partition.amount for partition in amounts.partitions),
+                        Decimal("0"),
                     )
+                    if partition_total != expense.amount:
+                        raise HTTPException(
+                            422,
+                            "GST partition amounts must equal the submitted expense total",
+                        )
+                else:
+                    if amounts.gross_amount is None or amounts.gst_amount is None:
+                        raise HTTPException(
+                            422,
+                            "Enter gross and GST amounts for every GST-marked expense",
+                        )
+                    if amounts.gross_amount + amounts.gst_amount != expense.amount:
+                        raise HTTPException(
+                            422,
+                            "Gross amount plus GST amount must equal the submitted total for every GST bill",
+                        )
             for expense in gst_expenses:
                 amounts = breakdown_by_id[expense.id]
-                expense.gross_amount = amounts.gross_amount
-                expense.gst_amount = amounts.gst_amount
+                if amounts.partitions:
+                    stored_partitions = []
+                    gross_total = Decimal("0")
+                    gst_total = Decimal("0")
+                    for partition in amounts.partitions:
+                        denominator = Decimal("100") + partition.gst_rate
+                        gross_amount = (
+                            partition.amount * Decimal("100") / denominator
+                        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        gst_amount = (
+                            partition.amount - gross_amount
+                        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        gross_total += gross_amount
+                        gst_total += gst_amount
+                        stored_partitions.append(
+                            {
+                                "amount": str(partition.amount),
+                                "gst_rate": str(partition.gst_rate),
+                                "gross_amount": str(gross_amount),
+                                "gst_amount": str(gst_amount),
+                            }
+                        )
+                    expense.gross_amount = gross_total
+                    expense.gst_amount = gst_total
+                    expense.gst_partitions_json = json.dumps(stored_partitions)
+                else:
+                    expense.gross_amount = amounts.gross_amount
+                    expense.gst_amount = amounts.gst_amount
+                    expense.gst_partitions_json = "[]"
         if action == "mark_paid":
             if not data.payment_date:
                 raise HTTPException(422, "Payment date is required")
@@ -1783,9 +1875,7 @@ def voucher_action(
             v.payment_date = data.payment_date
         if action == "start_payment":
             if not (
-                v.payment_account
-                and v.payment_method
-                and v.approval_recipient
+                v.payment_method
                 and v.approval_note_printed_at
                 and (not v.project_id or approval_project_reference(v))
             ):
@@ -1793,10 +1883,6 @@ def voucher_action(
                     409, "Complete and print the approval note before payment processing"
                 )
         if action == "print_note":
-            if not data.approval_recipient or not data.approval_recipient.strip():
-                raise HTTPException(422, "Enter who the approval note is addressed to")
-            if not data.payment_account or not data.payment_account.strip():
-                raise HTTPException(422, "Enter the account used to pay this voucher")
             if not data.payment_method:
                 raise HTTPException(422, "Choose a payment medium")
             project_reference = (
@@ -1809,9 +1895,9 @@ def voucher_action(
                     422, "Enter the project name or code for the approval note"
                 )
             require_approval_signatures(v)
-            v.approval_recipient = data.approval_recipient.strip()
+            v.approval_recipient = APPROVAL_RECIPIENT
             v.approval_project_code = project_reference
-            v.payment_account = data.payment_account.strip()
+            v.payment_account = None
             v.payment_method = data.payment_method
             v.approval_note_printed_at = utc_now()
         v.status = target_status

@@ -149,6 +149,9 @@ class ExpenseLine(Base):
     is_gst: Mapped[bool] = mapped_column(default=False, nullable=False)
     gross_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     gst_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    gst_partitions_json: Mapped[str] = mapped_column(
+        Text, default="[]", nullable=False
+    )
     attachments: Mapped[list["Attachment"]] = relationship(
         back_populates="expense_line", cascade="all, delete-orphan"
     )
