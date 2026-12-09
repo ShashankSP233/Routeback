@@ -338,10 +338,12 @@ class ExpenseIn(BaseModel):
 
     @model_validator(mode="after")
     def validate_gst_bill_and_food_mode(self) -> "ExpenseIn":
-        if self.is_gst and not (self.bill_number or "").strip():
-            raise ValueError("Bill number is required when GST is included")
         if self.bill_number is not None:
             self.bill_number = self.bill_number.strip() or None
+        if self.is_gst and not self.bill_number:
+            raise ValueError("Bill number is required when GST is included")
+        if self.category in {"Airfare", "Public transport"} and not self.bill_number:
+            raise ValueError("Bill number is required for Airfare and Public transport")
         if self.category == "Food":
             self.medium = None
         return self
@@ -360,9 +362,9 @@ class ExpenseGSTIn(BaseModel):
 
 
 class VoucherIn(BaseModel):
-    project_id: str | None = None
-    origin: str | None = Field(default=None, max_length=240)
-    destination: str | None = Field(default=None, max_length=240)
+    project_id: str = Field(min_length=1, max_length=80)
+    origin: str = Field(min_length=1, max_length=240)
+    destination: str = Field(min_length=1, max_length=240)
     travel_date: date
     travel_end_date: date
     medium: str | None = Field(default=None, max_length=100)
@@ -370,11 +372,17 @@ class VoucherIn(BaseModel):
     expenses: list[ExpenseIn] = Field(min_length=1, max_length=60)
 
     @model_validator(mode="after")
-    def require_route_without_project(self) -> "VoucherIn":
-        if not self.project_id and (
-            not (self.origin or "").strip() or not (self.destination or "").strip()
-        ):
-            raise ValueError("Select a project or enter both the start and destination")
+    def require_voucher_project_and_route(self) -> "VoucherIn":
+        self.project_id = self.project_id.strip()
+        self.origin = self.origin.strip()
+        self.destination = self.destination.strip()
+        self.purpose = self.purpose.strip()
+        if not self.project_id:
+            raise ValueError("Select a project")
+        if not self.origin or not self.destination:
+            raise ValueError("Enter both the start and destination locations")
+        if not self.purpose:
+            raise ValueError("Enter the purpose of the site visit")
         if self.travel_end_date < self.travel_date:
             raise ValueError("Travel end date must be on or after the start date")
         return self
@@ -699,6 +707,42 @@ def require_printed_note(v: Voucher) -> None:
     require_approval_signatures(v)
 
 
+def expense_purpose_summary(v: Voucher) -> str:
+    counts: dict[str, int] = {}
+    for expense in v.expenses:
+        if expense.category == "Airfare":
+            label = "airfare"
+        elif expense.category == "Food":
+            label = "food"
+        elif expense.category == "Public transport":
+            medium = (expense.medium or "").casefold()
+            label = (
+                "cab" if "cab" in medium or "taxi" in medium
+                else "bus" if "bus" in medium
+                else "train" if "train" in medium
+                else "auto-rickshaw" if "auto" in medium
+                else "public transport"
+            )
+        else:
+            label = "other expense"
+        counts[label] = counts.get(label, 0) + 1
+
+    plurals = {
+        "airfare": "airfares", "cab": "cabs", "food": "food", "bus": "bus",
+        "train": "train", "auto-rickshaw": "auto-rickshaws",
+        "public transport": "public transport", "other expense": "other expenses",
+    }
+    parts = [
+        f"{count} {plurals[label]}" if count > 1 else label
+        for label, count in counts.items()
+    ]
+    if not parts:
+        return "travel expenses"
+    if len(parts) == 1:
+        return f"{parts[0]} expenses"
+    return f"{', '.join(parts[:-1])} and {parts[-1]} expenses"
+
+
 def approval_note_html(v: Voucher) -> str:
     def value(text: object | None) -> str:
         return escape(str(text)) if text else "—"
@@ -754,6 +798,7 @@ def approval_note_html(v: Voucher) -> str:
 
     location = " → ".join(part for part in (v.origin, v.destination) if part)
     project = v.project.name if v.project else v.origin or "Site travel"
+    purpose_summary = expense_purpose_summary(v)
     project_code = approval_project_reference(v) or "—"
     employee_name = (
         v.employee.display_name
@@ -860,6 +905,15 @@ def approval_note_html(v: Voucher) -> str:
         if employee_name
         else ""
     )
+    payment_from = value(v.payment_account or "Not recorded")
+    payment_rows = "".join(
+        "<tr>"
+        f"<td>{index}</td><td>{value(project)}</td>"
+        f"<td>{value(v.destination or project)}</td>"
+        f"<td>{travel_dates}</td><td>{value(expense.category)}</td>"
+        f"<td class=\"amount\">{amount(expense.amount)}</td></tr>"
+        for index, expense in enumerate(v.expenses, start=1)
+    ) or '<tr><td colspan="5">No expense items recorded.</td></tr>'
     return (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         f"<title>Approval note {value(v.id)}</title><style>"
@@ -911,16 +965,18 @@ def approval_note_html(v: Voucher) -> str:
         f"<tr><td>To</td><td colspan=\"3\">{APPROVAL_RECIPIENT}</td></tr>"
         f"{from_row}"
         f"<tr><td>Subject</td><td colspan=\"3\">{value(v.purpose)} · {travel_dates}</td></tr>"
-        "</table><h2 class=\"section-title\">Project-wise Fund Requirement</h2>"
+        "</table><h2 class=\"section-title\">Payment:</h2>"
         "<table class=\"fund\"><thead><tr><th>Sr. No.</th><th>Project</th>"
-        "<th class=\"amount\">Requested Amount (Rs.)</th></tr></thead><tbody><tr>"
-        f"<td>1</td><td><strong>{value(project)}</strong>{project_code_markup}</td>"
-        f"<td class=\"amount\">{amount(v.amount)}</td></tr></tbody></table>"
-        "<table class=\"fund-total\"><tbody><tr><td>Total Request Amount</td>"
-        f"<td>{amount(v.amount)}</td></tr></tbody></table>"
+        "<th>Site / Location</th><th>Date</th><th>Category</th>"
+        "<th class=\"amount\">Amount (Rs.)</th></tr></thead><tbody>"
+        f"{payment_rows}"
+        "</tbody><tfoot><tr><td colspan=\"5\"><strong>Total</strong></td>"
+        f"<td class=\"amount\"><strong>{amount(v.amount)}</strong></td>"
+        "</tr></tfoot></table>"
         f"<p><strong>Amount in Words:</strong> {amount_in_words(v.amount)}</p>"
-        f"<div class=\"purpose\"><strong>Purpose:</strong> {value(v.purpose)} · {value(location or project)}</div>"
+        f"<div class=\"purpose\"><strong>Purpose:</strong> {value(v.purpose)} · {value(purpose_summary)} · {value(location or project)}</div>"
         f"<div class=\"payment\">{payment_to}"
+        f"<p><strong>Paid From:</strong> {payment_from}</p>"
         f"<p><strong>Mode:</strong> {payment_method}</p></div>"
         "<section class=\"digital-section\"><h2>Digital Verification</h2>"
         "<div class=\"digital-signatures\">"
@@ -1883,6 +1939,11 @@ def voucher_action(
                     409, "Complete and print the approval note before payment processing"
                 )
         if action == "print_note":
+            payment_account = (
+                data.payment_account.strip() if data.payment_account else ""
+            )
+            if not payment_account:
+                raise HTTPException(422, "Enter the company paying for this voucher")
             if not data.payment_method:
                 raise HTTPException(422, "Choose a payment medium")
             project_reference = (
@@ -1897,7 +1958,7 @@ def voucher_action(
             require_approval_signatures(v)
             v.approval_recipient = APPROVAL_RECIPIENT
             v.approval_project_code = project_reference
-            v.payment_account = None
+            v.payment_account = payment_account
             v.payment_method = data.payment_method
             v.approval_note_printed_at = utc_now()
         v.status = target_status
